@@ -1,161 +1,158 @@
 
-# ============================================================
-# LOOPED RAIN OWNER - AUTOMATIC STATIC MUSIC VIDEO GENERATOR
-# GitHub + Google Colab + Google Drive + FFmpeg
-# ============================================================
-
 import os
+import json
 import random
-import time
-import shutil
 import subprocess
+import tempfile
+from pathlib import Path
 from datetime import datetime
 
-from google.colab import auth
-import google.auth
-
+from google.oauth2.credentials import Credentials
+from google.auth.transport.requests import Request
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaIoBaseDownload, MediaFileUpload
 
-# ============================================================
-# CONFIGURATION
-# ============================================================
+
+# ======================================================
+# SETTINGS
+# ======================================================
 
 DRIVE_FOLDER_ID = "1X7ovnZzsox4Wxfx-9gYVe46YZfWPYqZq"
 
-# One video per run for the initial setup.
-# Change to None to process every audio file.
-VIDEOS_PER_RUN = 1
-
-# Video size targets (decimal GB)
-MIN_TARGET_GB = 1.70
-MAX_TARGET_GB = 1.82
-HARD_LIMIT_BYTES = 1_880_000_000
-
-# Video settings
-WIDTH = 1920
-HEIGHT = 1080
-FPS = 30
+MIN_GB = 1.70
+MAX_GB = 1.82
+MAX_BYTES = 1_880_000_000
 
 VIDEO_BITRATE = 7_800_000
 AUDIO_BITRATE = 192_000
 
-# Supported files
-IMAGE_EXTENSIONS = (
-    ".jpg", ".jpeg", ".png", ".webp",
-    ".bmp", ".gif", ".tiff"
-)
+WIDTH = 1920
+HEIGHT = 1080
+FPS = 30
 
-AUDIO_EXTENSIONS = (
+WORK = Path("/tmp/music_video_factory")
+DOWNLOADS = WORK / "downloads"
+OUTPUT = WORK / "output"
+
+IMAGE_FORMATS = {
+    ".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tiff"
+}
+
+AUDIO_FORMATS = {
     ".mp3", ".wav", ".m4a", ".aac",
     ".flac", ".ogg", ".opus", ".wma"
-)
+}
 
-WORK_DIR = "/content/looped_rain_work"
-DOWNLOAD_DIR = os.path.join(WORK_DIR, "downloads")
-OUTPUT_DIR = os.path.join(WORK_DIR, "rendered")
-
-os.makedirs(DOWNLOAD_DIR, exist_ok=True)
-os.makedirs(OUTPUT_DIR, exist_ok=True)
+DOWNLOADS.mkdir(parents=True, exist_ok=True)
+OUTPUT.mkdir(parents=True, exist_ok=True)
 
 
-# ============================================================
-# GOOGLE DRIVE CONNECTION
-# ============================================================
+# ======================================================
+# GOOGLE DRIVE LOGIN
+# ======================================================
 
 def connect_drive():
 
-    print("\nConnecting to Google Drive...")
+    token = os.environ.get("GOOGLE_TOKEN_JSON")
 
-    auth.authenticate_user()
+    if not token:
+        raise RuntimeError(
+            "Missing GOOGLE_TOKEN_JSON GitHub secret."
+        )
 
-    credentials, _ = google.auth.default(
+    info = json.loads(token)
+
+    credentials = Credentials.from_authorized_user_info(
+        info,
         scopes=["https://www.googleapis.com/auth/drive"]
     )
 
-    service = build(
+    if credentials.expired and credentials.refresh_token:
+        credentials.refresh(Request())
+
+    if not credentials.valid:
+        raise RuntimeError("Google Drive authentication failed.")
+
+    return build(
         "drive",
         "v3",
         credentials=credentials,
         cache_discovery=False
     )
 
-    print("Google Drive connected!")
-    return service
 
+# ======================================================
+# FIND ALL IMAGES AND SONGS
+# ======================================================
 
-# ============================================================
-# FIND FILES AUTOMATICALLY
-# ============================================================
+def find_media(service):
 
-def get_drive_files(service):
-
-    print("\nScanning your Google Drive folder...")
-
-    results = []
+    images = []
+    songs = []
     page_token = None
+
+    print("\nSCANNING GOOGLE DRIVE...")
 
     while True:
 
         response = service.files().list(
             q=f"'{DRIVE_FOLDER_ID}' in parents and trashed=false",
-            fields="nextPageToken,files(id,name,mimeType,size)",
             pageSize=1000,
             pageToken=page_token,
+            orderBy="name",
+            fields="nextPageToken,files(id,name,mimeType,size)",
             supportsAllDrives=True,
             includeItemsFromAllDrives=True
         ).execute()
 
-        results.extend(response.get("files", []))
+        for file in response.get("files", []):
+
+            name = file["name"].lower()
+            ext = Path(name).suffix
+
+            if ext in IMAGE_FORMATS:
+                images.append(file)
+
+            elif ext in AUDIO_FORMATS:
+                songs.append(file)
 
         page_token = response.get("nextPageToken")
 
         if not page_token:
             break
 
-    images = []
-    audios = []
-
-    for file in results:
-
-        name = file["name"].lower()
-
-        if name.endswith(IMAGE_EXTENSIONS):
-            images.append(file)
-
-        elif name.endswith(AUDIO_EXTENSIONS):
-            audios.append(file)
-
-    print(f"Images found: {len(images)}")
-    print(f"Audio files found: {len(audios)}")
+    print(f"IMAGES FOUND: {len(images)}")
+    print(f"SONGS FOUND: {len(songs)}")
 
     if not images:
-        raise Exception("No supported images found!")
+        raise RuntimeError("No images found in your Drive folder.")
 
-    if not audios:
-        raise Exception("No supported audio files found!")
+    if not songs:
+        raise RuntimeError("No audio files found in your Drive folder.")
 
-    return images, audios
+    return images, songs
 
 
-# ============================================================
+# ======================================================
 # CREATE OUTPUT FOLDER
-# ============================================================
+# ======================================================
 
 def get_output_folder(service):
 
-    response = service.files().list(
-        q=(
-            f"'{DRIVE_FOLDER_ID}' in parents "
-            "and name='OUTPUT' "
-            "and mimeType='application/vnd.google-apps.folder' "
-            "and trashed=false"
-        ),
+    query = (
+        f"'{DRIVE_FOLDER_ID}' in parents "
+        "and name='OUTPUT' "
+        "and mimeType='application/vnd.google-apps.folder' "
+        "and trashed=false"
+    )
+
+    result = service.files().list(
+        q=query,
         fields="files(id,name)",
         pageSize=10
     ).execute()
 
-    folders = response.get("files", [])
+    folders = result.get("files", [])
 
     if folders:
         return folders[0]["id"]
@@ -169,30 +166,28 @@ def get_output_folder(service):
         fields="id"
     ).execute()
 
-    print("Created OUTPUT folder in Google Drive.")
-
     return folder["id"]
 
 
-# ============================================================
-# DOWNLOAD MEDIA FROM DRIVE
-# ============================================================
+# ======================================================
+# DOWNLOAD MEDIA
+# ======================================================
 
-def download_file(service, file, destination):
+def download_media(service, file, destination):
 
-    print(f"\nDownloading: {file['name']}")
+    print(f"Downloading: {file['name']}")
 
     request = service.files().get_media(
         fileId=file["id"],
         supportsAllDrives=True
     )
 
-    with open(destination, "wb") as output:
+    with open(destination, "wb") as f:
 
         downloader = MediaIoBaseDownload(
-            output,
+            f,
             request,
-            chunksize=16 * 1024 * 1024
+            chunksize=8 * 1024 * 1024
         )
 
         done = False
@@ -202,90 +197,57 @@ def download_file(service, file, destination):
             status, done = downloader.next_chunk()
 
             if status:
-                print(f"Download: {int(status.progress() * 100)}%")
+                print(f"  {int(status.progress() * 100)}%")
 
     return destination
 
 
-# ============================================================
-# INSTALL FFMPEG
-# ============================================================
+# ======================================================
+# CREATE ONE STATIC IMAGE + ONE LOOPING SONG VIDEO
+# ======================================================
 
-def install_ffmpeg():
+def create_video(image_path, song_path, output_path):
 
-    if shutil.which("ffmpeg"):
-        print("FFmpeg already installed.")
-        return
-
-    print("\nInstalling FFmpeg...")
-
-    subprocess.run(
-        ["apt-get", "update", "-qq"],
-        check=True
-    )
-
-    subprocess.run(
-        ["apt-get", "install", "-y", "-qq", "ffmpeg"],
-        check=True
-    )
-
-    print("FFmpeg installed!")
-
-
-# ============================================================
-# VIDEO RENDERING
-# ============================================================
-
-def render_video(image_path, audio_path, output_path):
-
-    target_gb = random.uniform(
-        MIN_TARGET_GB,
-        MAX_TARGET_GB
-    )
-
+    target_gb = random.uniform(MIN_GB, MAX_GB)
     target_bytes = int(target_gb * 1_000_000_000)
 
-    total_bitrate = VIDEO_BITRATE + AUDIO_BITRATE
+    bitrate = VIDEO_BITRATE + AUDIO_BITRATE
 
-    # Leave a small margin for MP4 container overhead.
-    duration = (
-        target_bytes * 8 / total_bitrate
-    ) * 0.975
+    duration = target_bytes * 8 / bitrate
 
-    print("\n================================")
-    print("VIDEO RENDERING")
-    print("================================")
+    print("\nVIDEO SETTINGS")
+    print(f"Target: {target_gb:.3f} GB")
+    print(f"Duration: {duration / 60:.2f} minutes")
+    print("One static image. One looping song.")
 
-    print(f"Target size: {target_gb:.2f} GB")
-    print(f"Estimated duration: {duration / 60:.2f} minutes")
+    for attempt in range(5):
 
-    for attempt in range(4):
-
-        if os.path.exists(output_path):
-            os.remove(output_path)
+        if output_path.exists():
+            output_path.unlink()
 
         command = [
-
-            "ffmpeg", "-y",
+            "ffmpeg",
+            "-y",
             "-hide_banner",
-            "-loglevel", "warning",
+            "-loglevel", "error",
             "-stats",
 
-            # One static image
+            # STATIC IMAGE
             "-loop", "1",
             "-framerate", str(FPS),
-            "-i", image_path,
+            "-i", str(image_path),
 
-            # Infinite audio loop
+            # LOOP SONG FOREVER
             "-stream_loop", "-1",
-            "-i", audio_path,
+            "-i", str(song_path),
 
             "-map", "0:v:0",
             "-map", "1:a:0",
 
+            # VIDEO DURATION
             "-t", str(duration),
 
-            # 1080p output
+            # IMAGE FITS 1080P FRAME
             "-vf",
             f"scale={WIDTH}:{HEIGHT}:"
             "force_original_aspect_ratio=decrease,"
@@ -294,7 +256,7 @@ def render_video(image_path, audio_path, output_path):
 
             "-r", str(FPS),
 
-            # H.264
+            # VIDEO
             "-c:v", "libx264",
             "-preset", "veryfast",
             "-b:v", str(VIDEO_BITRATE),
@@ -303,60 +265,57 @@ def render_video(image_path, audio_path, output_path):
             "-bufsize", str(VIDEO_BITRATE * 2),
             "-x264-params", "nal-hrd=cbr:filler=1",
 
-            # AAC audio
+            # AUDIO
             "-c:a", "aac",
             "-b:a", str(AUDIO_BITRATE),
 
             # MP4
             "-movflags", "+faststart",
-            output_path
+            str(output_path)
         ]
 
-        print(f"\nRendering attempt {attempt + 1}/4...")
+        print(f"\nRENDERING ATTEMPT {attempt + 1}/5")
 
         subprocess.run(command, check=True)
 
-        actual_bytes = os.path.getsize(output_path)
-
+        actual_bytes = output_path.stat().st_size
         actual_gb = actual_bytes / 1_000_000_000
 
-        print(f"Rendered size: {actual_gb:.3f} GB")
+        print(f"ACTUAL SIZE: {actual_gb:.3f} GB")
 
-        if actual_bytes <= HARD_LIMIT_BYTES:
-
-            print("File size accepted!")
+        if actual_bytes <= MAX_BYTES:
+            print("SIZE ACCEPTED.")
             return actual_bytes
 
-        print("File too large. Reducing duration.")
+        # Correct duration using actual output bitrate
+        actual_bitrate = actual_bytes * 8 / duration
 
-        duration *= 0.96
+        duration *= (target_bytes / actual_bytes) * 0.995
 
-    raise Exception(
-        "Could not produce a video below the safety limit."
+    raise RuntimeError(
+        "Video could not pass the size safety check."
     )
 
 
-# ============================================================
-# UPLOAD FINISHED VIDEO TO GOOGLE DRIVE
-# ============================================================
+# ======================================================
+# UPLOAD VIDEO TO GOOGLE DRIVE
+# ======================================================
 
-def upload_video(service, output_folder_id, video_path):
+def upload_video(service, folder_id, path):
 
-    filename = os.path.basename(video_path)
-
-    print("\nUploading finished video to Google Drive...")
+    print("\nUPLOADING VIDEO TO GOOGLE DRIVE...")
 
     media = MediaFileUpload(
-        video_path,
+        str(path),
         mimetype="video/mp4",
         resumable=True,
-        chunksize=64 * 1024 * 1024
+        chunksize=8 * 1024 * 1024
     )
 
     request = service.files().create(
         body={
-            "name": filename,
-            "parents": [output_folder_id]
+            "name": path.name,
+            "parents": [folder_id]
         },
         media_body=media,
         fields="id,name,size"
@@ -369,129 +328,99 @@ def upload_video(service, output_folder_id, video_path):
         status, response = request.next_chunk()
 
         if status:
-
             print(
-                f"Upload progress: "
-                f"{int(status.progress() * 100)}%"
+                f"UPLOAD: {int(status.progress() * 100)}%"
             )
 
-    print("\nUPLOAD COMPLETE!")
-    print("Google Drive file:", response["name"])
-    print("File ID:", response["id"])
+    print("UPLOADED:", response["name"])
 
     return response
 
 
-# ============================================================
-# MAIN AUTOMATION
-# ============================================================
+# ======================================================
+# MAIN: PROCESS EVERY SONG
+# ======================================================
 
 def main():
 
-    print("\n")
-    print("==========================================")
-    print(" LOOPED RAIN OWNER - VIDEO FACTORY")
-    print("==========================================")
-
-    install_ffmpeg()
+    print("\n===================================")
+    print("STATIC MUSIC VIDEO FACTORY")
+    print("===================================")
 
     service = connect_drive()
 
-    images, audios = get_drive_files(service)
+    images, songs = find_media(service)
 
-    output_folder_id = get_output_folder(service)
+    output_folder = get_output_folder(service)
 
-    # Choose jobs
-    if VIDEOS_PER_RUN is None:
+    # Pair each song with one image.
+    # Reuse images if there are more songs.
 
-        jobs = [
-            (random.choice(images), audio)
-            for audio in audios
-        ]
+    random.shuffle(images)
 
-    else:
+    print(f"\nTOTAL VIDEOS TO MAKE: {len(songs)}")
 
-        all_pairs = [
-            (image, audio)
-            for image in images
-            for audio in audios
-        ]
+    for index, song in enumerate(songs):
 
-        random.shuffle(all_pairs)
+        image = images[index % len(images)]
 
-        jobs = all_pairs[:VIDEOS_PER_RUN]
+        print("\n===================================")
+        print(f"VIDEO {index + 1} / {len(songs)}")
+        print("===================================")
 
-    print(f"\nVideos scheduled: {len(jobs)}")
+        print("IMAGE:", image["name"])
+        print("SONG:", song["name"])
 
-    for index, (image, audio) in enumerate(jobs, 1):
-
-        print("\n")
-        print("==========================================")
-        print(f" VIDEO {index}/{len(jobs)}")
-        print("==========================================")
-
-        print("Selected image:", image["name"])
-        print("Selected audio:", audio["name"])
-
-        image_path = os.path.join(
-            DOWNLOAD_DIR,
-            f"image_{index}{os.path.splitext(image['name'])[1]}"
+        image_path = DOWNLOADS / (
+            f"image_{index}{Path(image['name']).suffix}"
         )
 
-        audio_path = os.path.join(
-            DOWNLOAD_DIR,
-            f"audio_{index}{os.path.splitext(audio['name'])[1]}"
+        song_path = DOWNLOADS / (
+            f"song_{index}{Path(song['name']).suffix}"
         )
-
-        download_file(service, image, image_path)
-
-        download_file(service, audio, audio_path)
 
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
 
-        output_name = (
-            f"LoopedVideo_{timestamp}_{index}.mp4"
+        video_path = OUTPUT / (
+            f"Music_Video_{index + 1}_{timestamp}.mp4"
         )
 
-        output_path = os.path.join(
-            OUTPUT_DIR,
-            output_name
-        )
+        try:
 
-        actual_bytes = render_video(
-            image_path,
-            audio_path,
-            output_path
-        )
+            download_media(service, image, image_path)
 
-        # Final hard check before upload
-        if actual_bytes >= HARD_LIMIT_BYTES:
-            raise Exception("Safety check failed. Upload cancelled.")
+            download_media(service, song, song_path)
 
-        upload_video(
-            service,
-            output_folder_id,
-            output_path
-        )
+            size = create_video(
+                image_path,
+                song_path,
+                video_path
+            )
 
-        print("\nVIDEO SUCCESSFULLY COMPLETED!")
+            if size > MAX_BYTES:
+                raise RuntimeError("Safety limit exceeded.")
 
-        # Clean temporary files
-        for path in [image_path, audio_path, output_path]:
+            upload_video(
+                service,
+                output_folder,
+                video_path
+            )
 
-            if os.path.exists(path):
-                os.remove(path)
+            print(f"VIDEO {index + 1} FINISHED!")
 
-    print("\n")
-    print("==========================================")
-    print(" ALL REQUESTED VIDEOS COMPLETED!")
-    print(" CHECK YOUR GOOGLE DRIVE / OUTPUT")
-    print("==========================================")
+        finally:
 
+            # Clean local files before next video.
+            for path in [image_path, song_path, video_path]:
 
-# ============================================================
-# START
-# ============================================================
+                if path.exists():
+                    path.unlink()
+
+    print("\n===================================")
+    print("ALL VIDEOS COMPLETED!")
+    print("CHECK GOOGLE DRIVE / OUTPUT")
+    print("===================================")
+
 
 if __name__ == "__main__":
     main()
